@@ -1,0 +1,116 @@
+# ===========================================
+# Nginx Configuration for Gesture Page App
+# ===========================================
+# Copy this to your nginx sites-available and modify as needed
+# Example: /etc/nginx/sites-available/gesture-app.conf
+# Then symlink: ln -s /etc/nginx/sites-available/gesture-app.conf /etc/nginx/sites-enabled/
+
+# Upstream backend server (Node.js app running on port 3000)
+upstream gesture_backend {
+    server 127.0.0.1:3000;
+    keepalive 32;
+}
+
+# Main server configuration
+server {
+    listen 80;
+    server_name your-domain.com;  # Change to your domain or use localhost
+
+    # Security headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+
+    # Gzip compression
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_proxied any;
+    gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml;
+
+    # Client body size limit (for file uploads - 20MB)
+    client_max_body_size 20M;
+
+    # API routes - proxy to backend
+    location /api/ {
+        proxy_pass http://gesture_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache_bypass $http_upgrade;
+        proxy_read_timeout 60s;
+    }
+
+    # Public page access - proxy to backend
+    location /p/ {
+        proxy_pass http://gesture_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Health check endpoint
+    location /health {
+        proxy_pass http://gesture_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+    }
+
+    # Serve uploaded images directly (optional - can also be proxied to backend)
+    # Adjust the path to match your deployment location
+    location /uploads/ {
+        alias /path/to/your/Myapp/uploads/;  # Change to your actual path
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+
+        # Security: only serve images
+        location ~ \.(jpg|jpeg|png|gif|webp)$ {
+            try_files $uri =404;
+        }
+    }
+
+    # Serve default test images
+    location /uploads/default/ {
+        alias /path/to/your/Myapp/test/;  # Change to your actual path
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    # Root location - can serve a landing page or redirect
+    location / {
+        return 200 '{"message": "Gesture Page API", "status": "running"}';
+        add_header Content-Type application/json;
+    }
+
+    # Error pages
+    error_page 500 502 503 504 /50x.html;
+    location = /50x.html {
+        root /usr/share/nginx/html;
+    }
+}
+
+# ===========================================
+# HTTPS Configuration (recommended for production)
+# ===========================================
+# server {
+#     listen 443 ssl http2;
+#     server_name your-domain.com;
+#
+#     ssl_certificate /path/to/your/fullchain.pem;
+#     ssl_certificate_key /path/to/your/privkey.pem;
+#
+#     # ... copy the location blocks from above ...
+# }
+#
+# # Redirect HTTP to HTTPS
+# server {
+#     listen 80;
+#     server_name your-domain.com;
+#     return 301 https://$server_name$request_uri;
+# }

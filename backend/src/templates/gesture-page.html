@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>我的相册</title>
+    <!-- 引入 MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+
+        /* 修改：视频全屏作为背景 */
+        .input_video {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* 镜像 */
+            z-index: -1; /* 放在最底层 */
+            opacity: {{VIDEO_OPACITY_CSS}}; /* 修改：降低透明度，让背景回归黑色为主，视频隐约可见 */
+            filter: grayscale(0.5); /* 可选：稍微降低饱和度，让画面更融合 */
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00d0ff;
+            font-size: 1.5rem;
+            text-align: center;
+            z-index: 20;
+            pointer-events: none;
+            text-shadow: 0 0 10px #00d0ff;
+            background: rgba(0,0,0,0.8);
+            padding: 20px 40px;
+            border-radius: 10px;
+            border: 1px solid #00d0ff;
+        }
+
+        #info {
+            position: absolute;
+            top: 20px; left: 20px;
+            color: rgba(255,255,255,0.9);
+            pointer-events: none;
+            z-index: 5;
+            line-height: 1.6;
+            text-shadow: 0 0 4px #000;
+        }
+        .key-point { color: #00d0ff; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <video class="input_video"></video>
+    <div id="loading">正在初始化视觉核心...<br><span style="font-size:0.8rem; color:#aaa">请允许摄像头权限</span></div>
+    <script>
+        // ==========================================
+        // 1. 全局变量与配置
+        // ==========================================
+        const CONFIG = {
+            particleCount: 60000,
+            galaxyRadius: 8,
+            colors: {
+                core: '#ffba5c',
+                outer: '#0d226b',
+                text: '#00d0ff'
+            },
+            camZ: { min: 2, max: 20, default: 8, target: 8 }
+        };
+
+        let scene, camera, renderer;
+        let galaxyPoints, galaxyMaterial, galaxyGeometry;
+        let imagePlane; // 右手控制的图片
+        let time = 0;
+
+        // 状态管理
+        const STATE = {
+            morphTarget: 'GALAXY', // 'GALAXY', 'TEXT'
+            textString: '',
+            morphFactor: 0, // 0 = Galaxy, 1 = Text
+            rotationSpeed: 0.5, // 动态速度
+            pinchStartDistance: 0,
+            isPinching: false,
+            handImageScale: 0,
+            manualRotationTarget: 0, // 手动旋转的目标角度
+            isManualRotating: false  // 是否处于手动旋转模式
+        };
+
+        // 缓存文字粒子位置
+        const textPosCache = {};
+
+        // 配置化的图片URL列表
+        const IMAGE_URLS = {{IMAGE_URLS_JSON}};
+        const imageTextureLoader = new THREE.TextureLoader();
+        const imageTextureCache = new Map();
+
+        // 配置化的手势文字
+        const GESTURE_TEXTS = {{GESTURE_TEXTS_JSON}};
+
+        // 配置化的视频透明度
+        const VIDEO_OPACITY_DEFAULT = "{{VIDEO_OPACITY_JS}}";
+
+        // ==========================================
+        // 2. Three.js 场景初始化
+        // ==========================================
+        function initThree() {
+            scene = new THREE.Scene();
+            // 修改：移除雾效和背景色，以便显示摄像头视频
+            // scene.fog = new THREE.FogExp2(0x020205, 0.03);
+            // scene.background = new THREE.Color(0x020205);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 0, CONFIG.camZ.default);
+
+            // 修改：开启 alpha 透明，让 canvas 背景透明
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            // 生成星系
+            createGalaxy();
+
+            // 初始设备适配
+            updateCameraDistance();
+            camera.position.z = CONFIG.camZ.default;
+            CONFIG.camZ.target = CONFIG.camZ.default;
+
+            // 生成右手控制的图片平面
+            createImagePlane();
+
+            // 预先缓存所有手势文字的粒子位置
+            GESTURE_TEXTS.forEach(str => {
+                textPosCache[str] = generateTextPositions(str);
+            });
+
+            window.addEventListener('resize', onResize);
+            animate();
+        }
+
+        // ==========================================
+        // 3. 核心：Shader 粒子系统 (支持变形)
+        // ==========================================
+        function createGalaxy() {
+            galaxyGeometry = new THREE.BufferGeometry();
+
+            const positions = new Float32Array(CONFIG.particleCount * 3); // 基础星系位置
+            const targetPositions = new Float32Array(CONFIG.particleCount * 3); // 变形目标位置
+            const colors = new Float32Array(CONFIG.particleCount * 3);
+            const sizes = new Float32Array(CONFIG.particleCount);
+            const randoms = new Float32Array(CONFIG.particleCount * 3);
+            const phases = new Float32Array(CONFIG.particleCount); // 用于闪烁动画
+
+            const colorInside = new THREE.Color(CONFIG.colors.core);
+            const colorOutside = new THREE.Color(CONFIG.colors.outer);
+
+            for(let i = 0; i < CONFIG.particleCount; i++) {
+                const i3 = i * 3;
+
+                // --- 星系形态计算 ---
+                const radius = Math.random() * CONFIG.galaxyRadius;
+                const branchAngle = (i % 3) / 3 * Math.PI * 2;
+                const spinAngle = radius * 1;
+
+                const randomX = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * 0.5 * radius;
+                const randomY = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * 0.5 * radius;
+                const randomZ = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * 0.5 * radius;
+
+                const gx = Math.cos(branchAngle + spinAngle) * radius + randomX;
+                const gy = randomY * 0.5;
+                const gz = Math.sin(branchAngle + spinAngle) * radius + randomZ;
+
+                positions[i3] = gx;
+                positions[i3+1] = gy;
+                positions[i3+2] = gz;
+
+                // 初始目标位置 = 星系位置
+                targetPositions[i3] = gx;
+                targetPositions[i3+1] = gy;
+                targetPositions[i3+2] = gz;
+
+                // --- 颜色 ---
+                const mixedColor = colorInside.clone().lerp(colorOutside, radius / CONFIG.galaxyRadius);
+                colors[i3] = mixedColor.r;
+                colors[i3+1] = mixedColor.g;
+                colors[i3+2] = mixedColor.b;
+
+                // --- 大小 & 随机 ---
+                sizes[i] = Math.random();
+                randoms[i3] = Math.random();
+                randoms[i3+1] = Math.random();
+                randoms[i3+2] = Math.random();
+                phases[i] = Math.random() * Math.PI * 2;
+            }
+
+            galaxyGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            galaxyGeometry.setAttribute('aTarget', new THREE.BufferAttribute(targetPositions, 3));
+            galaxyGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            galaxyGeometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+            galaxyGeometry.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+
+            // --- Shader Material ---
+            galaxyMaterial = new THREE.ShaderMaterial({
+                vertexShader: `
+                    uniform float uTime;
+                    uniform float uPixelRatio;
+                    uniform float uMorphFactor; // 0=Galaxy, 1=Text
+
+                    attribute vec3 aTarget;
+                    attribute float aSize;
+                    attribute float aPhase;
+                    attribute vec3 color;
+
+                    varying vec3 vColor;
+                    varying float vAlpha;
+
+                    // 旋转矩阵
+                    mat2 rotate(float angle) {
+                        return mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
+                    }
+
+                    void main() {
+                        vec3 pos = position; // 原始星系位置
+                        vec3 target = aTarget; // 目标文字位置
+
+                        // --- 1. 星系状态动画 (旋转) ---
+                        // 只有在 uMorphFactor 接近 0 时才计算旋转，避免文字跟着转
+                        float rotationStrength = 1.0 - uMorphFactor;
+                        if (rotationStrength > 0.01) {
+                            // 简单的轨道旋转
+                            float angle = uTime * 0.2 * (1.0 / (length(pos.xz) + 0.1));
+                            vec2 rotatedXZ = rotate(angle) * pos.xz;
+                            pos.x = rotatedXZ.x;
+                            pos.z = rotatedXZ.y;
+                        }
+
+                        // --- 2. 混合变形 ---
+                        // 使用平滑的缓动函数
+                        vec3 finalPos = mix(pos, target, uMorphFactor);
+
+                        // --- 3. 变换 ---
+                        vec4 viewPosition = viewMatrix * modelMatrix * vec4(finalPos, 1.0);
+                        gl_Position = projectionMatrix * viewPosition;
+
+                        // --- 4. 大小 ---
+                        gl_PointSize = 20.0 * aSize * uPixelRatio;
+                        gl_PointSize *= (1.0 / -viewPosition.z);
+
+                        // 文字状态下稍微放大粒子
+                        gl_PointSize *= (1.0 + uMorphFactor * 0.5);
+
+                        // --- 5. 颜色传递 ---
+                        // 原始星系颜色
+                        vec3 galaxyColor = color;
+
+                        // 文字高亮颜色 (超亮金白色: R=1.0, G=0.9, B=0.5)，乘以 3.0 倍增益
+                        vec3 textColor = vec3(1.0, 0.9, 0.5) * 3.0;
+
+                        // 根据变形因子混合颜色
+                        vColor = mix(galaxyColor, textColor, uMorphFactor);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vColor;
+
+                    void main() {
+                        // 圆形遮罩
+                        float d = distance(gl_PointCoord, vec2(0.5));
+                        float strength = 1.0 - step(0.5, d);
+                        strength = pow(1.0 - d * 2.0, 2.0); // 软边
+
+                        if (strength < 0.05) discard;
+
+                        gl_FragColor = vec4(vColor, strength);
+                    }
+                `,
+                uniforms: {
+                    uTime: { value: 0 },
+                    uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+                    uMorphFactor: { value: 0 }
+                },
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            });
+
+            galaxyPoints = new THREE.Points(galaxyGeometry, galaxyMaterial);
+            scene.add(galaxyPoints);
+        }
+
+        function generateTextPositions(text) {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = 400;
+            canvas.height = 200;
+
+            ctx.fillStyle = 'black';
+            ctx.fillRect(0, 0, 400, 200);
+            ctx.fillStyle = 'white';
+
+            // --- 动态字号适配 (最多10字母或5汉字) ---
+            let fontSize = 120; // 初始最大字号
+            ctx.font = `Bold ${fontSize}px "Microsoft YaHei", "SimHei", Arial`;
+
+            // 测量并调整
+            const maxW = 350; // 留出边距
+            let textWidth = ctx.measureText(text).width;
+
+            if (textWidth > maxW) {
+                fontSize = Math.floor(fontSize * (maxW / textWidth));
+            }
+
+            ctx.font = `Bold ${fontSize}px "Microsoft YaHei", "SimHei", Arial`;
+            // -------------------------------------
+
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, 200, 100);
+
+            const imageData = ctx.getImageData(0, 0, 400, 200);
+            const pixels = imageData.data;
+            const positions = [];
+
+            // 扫描像素
+            for (let y = 0; y < 200; y += 2) { // 步长改为2，避免粒子过多，因为分辨率翻倍了
+                for (let x = 0; x < 400; x += 2) {
+                    const alpha = pixels[(y * 400 + x) * 4]; // 只看红色通道或Alpha
+                    if (alpha > 128) {
+                        // 映射到 3D 空间
+                        // x: 0~400 -> -5 ~ 5 (范围不变，只是源分辨率变了)
+                        // y: 0~200 -> 2.5 ~ -2.5
+                        const px = (x - 200) * 0.04; // 系数减半 (0.08 -> 0.04)
+                        const py = -(y - 100) * 0.04;
+                        const pz = (Math.random() - 0.5) * 0.1; // 修改：减小文字本身的厚度 (0.5 -> 0.1)，让笔画更锐利
+
+                        // 为了增加粒子密度，每个像素生成多个点
+                        for(let k=0; k<3; k++) { // 稍微减少每个像素生成的点数，平衡总粒子数
+                            positions.push(
+                                px + (Math.random()-0.5)*0.05, // 修改：减小文字骨架自身的抖动 (0.1 -> 0.05)
+                                py + (Math.random()-0.5)*0.05,
+                                pz + (Math.random()-0.5)*0.05
+                            );
+                        }
+                    }
+                }
+            }
+            return positions;
+        }
+
+        // 更新 BufferAttribute 以实现变形
+        function updateMorphTarget(textStr) {
+            if (STATE.textString === textStr) return; //-
+            STATE.textString = textStr;
+
+            const targetPosArray = textPosCache[textStr];
+            const attr = galaxyGeometry.attributes.aTarget;
+            const array = attr.array;
+
+            // 1. 如果没有文字 (Galaxy Mode)，目标位置 = 原始位置 (position attribute)
+            if (!textStr || !targetPosArray) {
+                const positions = galaxyGeometry.attributes.position.array;
+                for (let i = 0; i < array.length; i++) {
+                    array[i] = positions[i];
+                }
+            } else {
+                // 2. 如果有文字，填充目标位置
+                for (let i = 0; i < CONFIG.particleCount; i++) {
+                    const i3 = i * 3;
+                    if (i < targetPosArray.length / 3) {
+                        // 使用文字坐标
+                        array[i3] = targetPosArray[i3];
+                        array[i3+1] = targetPosArray[i3+1];
+                        array[i3+2] = targetPosArray[i3+2];
+                    } else {
+                        // 随机选一个已有的文字点作为引力核心
+                        const targetIndex = Math.floor(Math.random() * (targetPosArray.length / 3)) * 3;
+
+                        // 在这个核心点周围随机散布 (辉光效果)
+                        // 修改：大幅减小散布半径，让粒子更紧凑，文字更清晰
+                        // 之前是 0.5 + 1.5 = 2.0，现在改为 0.1 + 0.2 = 0.3，收紧了约 6-7 倍
+                        const spread = 0.1 + Math.random() * 0.2;
+                        array[i3] = targetPosArray[targetIndex] + (Math.random()-0.5) * spread;
+                        array[i3+1] = targetPosArray[targetIndex+1] + (Math.random()-0.5) * spread;
+                        array[i3+2] = targetPosArray[targetIndex+2] + (Math.random()-0.5) * spread; // Z轴也压扁一点
+                    }
+                }
+            }
+            attr.needsUpdate = true;
+        }
+
+        // ==========================================
+        // 5. 右手交互物品：全息数据卡片
+        // ==========================================
+        function createImagePlane() {
+            const geometry = new THREE.PlaneGeometry(1, 1);
+            const material = new THREE.MeshBasicMaterial({
+                transparent: true,
+                opacity: 1,
+                side: THREE.DoubleSide,
+                depthWrite: false
+            });
+
+            imagePlane = new THREE.Mesh(geometry, material);
+            imagePlane.visible = false;
+            imagePlane.userData.aspect = 1;
+            scene.add(imagePlane);
+        }
+
+        function setImagePlaneTexture(url) {
+            const cached = imageTextureCache.get(url);
+            if (cached) {
+                imagePlane.material.map = cached;
+                imagePlane.material.needsUpdate = true;
+                const img = cached.image;
+                if (img && img.width && img.height) imagePlane.userData.aspect = img.width / img.height;
+                return;
+            }
+
+            imageTextureLoader.load(url, (texture) => {
+                texture.encoding = THREE.sRGBEncoding;
+                texture.needsUpdate = true;
+                imageTextureCache.set(url, texture);
+
+                if (!imagePlane) return;
+                imagePlane.material.map = texture;
+                imagePlane.material.needsUpdate = true;
+
+                const img = texture.image;
+                if (img && img.width && img.height) imagePlane.userData.aspect = img.width / img.height;
+            });
+        }
+
+        // ==========================================
+        // 6. MediaPipe 手势逻辑
+        // ==========================================
+        const videoElement = document.getElementsByClassName('input_video')[0];
+
+        function onResults(results) {
+            // 隐藏加载动画
+            document.getElementById('loading').style.display = 'none';
+
+            // 重置状态
+            let leftHandFound = false;
+            let rightHandFound = false;
+
+            if (results.multiHandLandmarks) {
+                for (const [index, landmarks] of results.multiHandLandmarks.entries()) {
+                    // 获取手的标签 (Left/Right)
+                    const label = results.multiHandedness[index].label;
+
+                    if (label === 'Right') { // MediaPipe "Right" 通常是用户的左手 (镜像后)
+                        processLeftHand(landmarks); // 左手逻辑
+                        leftHandFound = true;
+                    }
+                    if (label === 'Left') { // MediaPipe "Left" 通常是用户的右手
+                        processRightHand(landmarks); // 右手逻辑
+                        rightHandFound = true;
+                    }
+                }
+            }
+
+            // 如果手移除了，恢复默认
+            if (!leftHandFound) {
+                // 恢复默认视角
+                CONFIG.camZ.target = CONFIG.camZ.default;
+                // 恢复星系形态
+                STATE.morphTarget = 'GALAXY';
+            }
+            if (!rightHandFound) {
+                STATE.rotationSpeed = 0.5; // 恢复旋转
+                imagePlane.visible = false;
+                STATE.isPinching = false;
+                STATE.isManualRotating = false; // 停止手动旋转
+            }
+        }
+
+        // --- 左手逻辑：手势识别 ---
+        function processLeftHand(landmarks) {
+            // 判断每个手指是否伸出
+            const isThumbUp = landmarks[4].x < landmarks[3].x;
+            const isIndexUp = landmarks[8].y < landmarks[6].y;
+            const isMiddleUp = landmarks[12].y < landmarks[10].y;
+            const isRingUp = landmarks[16].y < landmarks[14].y;
+            const isPinkyUp = landmarks[20].y < landmarks[18].y;
+
+            let fingersUp = 0;
+            if (isThumbUp) fingersUp++;
+            if (isIndexUp) fingersUp++;
+            if (isMiddleUp) fingersUp++;
+            if (isRingUp) fingersUp++;
+            if (isPinkyUp) fingersUp++;
+
+            // 特殊手势：I LOVE YOU (拇指、食指、小指伸出，中指、无名指弯曲)
+            if (isThumbUp && isIndexUp && !isMiddleUp && !isRingUp && isPinkyUp) {
+                CONFIG.camZ.target = CONFIG.camZ.default;
+                STATE.morphTarget = 'TEXT';
+                updateMorphTarget(GESTURE_TEXTS[4]); // text_5: I LOVE YOU
+                return;
+            }
+
+            // 映射逻辑
+            if (fingersUp === 0) { // 握拳
+                CONFIG.camZ.target = CONFIG.camZ.max; // 缩小 (相机远)
+                STATE.morphTarget = 'GALAXY';
+            } else if (fingersUp === 5) { // 张开
+                CONFIG.camZ.target = CONFIG.camZ.min; // 放大 (相机近)
+                STATE.morphTarget = 'GALAXY';
+            } else {
+                CONFIG.camZ.target = CONFIG.camZ.default;
+                STATE.morphTarget = 'TEXT';
+
+                if (fingersUp === 1) updateMorphTarget(GESTURE_TEXTS[0]); // text_1
+                if (fingersUp === 2) updateMorphTarget(GESTURE_TEXTS[1]); // text_2
+                if (fingersUp === 3) updateMorphTarget(GESTURE_TEXTS[2]); // text_3
+                if (fingersUp === 4) updateMorphTarget(GESTURE_TEXTS[3]); // text_4
+            }
+        }
+
+        // --- 右手逻辑：捏合控制 & 食指旋转 ---
+        function processRightHand(landmarks) {
+            // 判断右手每个手指是否伸出
+            const isThumbUp = landmarks[4].x > landmarks[3].x; // 右手大拇指在镜像下判断
+            const isIndexUp = landmarks[8].y < landmarks[6].y;
+            const isMiddleUp = landmarks[12].y < landmarks[10].y;
+            const isRingUp = landmarks[16].y < landmarks[14].y;
+            const isPinkyUp = landmarks[20].y < landmarks[18].y;
+
+            const videoEl = document.querySelector('.input_video');
+
+            // 1. 右手握拳 (所有手指都弯曲) -> 关闭摄像头背景
+            if (!isThumbUp && !isIndexUp && !isMiddleUp && !isRingUp && !isPinkyUp) {
+                if (videoEl) videoEl.style.opacity = "0";
+            }
+            // 2. 右手 I LOVE YOU 手势 (拇指、食指、小指伸出，中指、无名指弯曲) -> 开启摄像头背景
+            else if (isThumbUp && isIndexUp && !isMiddleUp && !isRingUp && isPinkyUp) {
+                if (videoEl) videoEl.style.opacity = VIDEO_OPACITY_DEFAULT; // 恢复默认透明度
+            }
+
+            // 计算食指尖(8)和拇指尖(4)的距离
+            const dx = landmarks[8].x - landmarks[4].x;
+            const dy = landmarks[8].y - landmarks[4].y;
+            const distance = Math.sqrt(dx*dx + dy*dy); // 2D 距离
+
+            // 捏合阈值
+            const PINCH_THRESHOLD = 0.05;
+
+            // 检测手指状态 (Up/Down)
+            // 注意：右手(Left Label)在镜像后，x方向可能需要注意，但这里我们用y判断弯曲
+            const isMiddleDown = landmarks[12].y > landmarks[10].y;
+            const isRingDown = landmarks[16].y > landmarks[14].y;
+            const isPinkyDown = landmarks[20].y > landmarks[18].y;
+
+            // 1. 判断是否是"单食指伸出"模式 (用于旋转控制)
+            if (isIndexUp && isMiddleDown && isRingDown && isPinkyDown && distance > PINCH_THRESHOLD) {
+                STATE.isManualRotating = true;
+
+                // 进入"只伸出食指"模式时，清除/隐藏图片卡片
+                STATE.isPinching = false;
+                if (imagePlane) {
+                    imagePlane.visible = false;
+                    imagePlane.scale.set(0, 0, 0);
+                }
+
+                // 获取食指尖的 X 坐标 (0.0 ~ 1.0)
+                // 0 (左) -> 旋转负角度, 1 (右) -> 旋转正角度
+                const rawX = landmarks[8].x;
+                // 映射到 -PI ~ PI 范围，可以根据需要调整灵敏度
+                // 镜像后，左边是1，右边是0 ? MediaPipe landmarks coordinates:
+                // x: [0, 1] mapped to the image width. 0 is left, 1 is right.
+                // Video is scaled -1, so visually left might be x=1. Let's just map directly.
+                // 假设 x=0.5 是中心，不旋转。
+                // 我们让旋转跟随手指：
+                STATE.manualRotationTarget = (0.5 - rawX) * 4.0; // 4.0 是倍率，扩大旋转范围
+
+            } else {
+                STATE.isManualRotating = false;
+
+                const vec = new THREE.Vector3(
+                    // X 轴反转：因为视频被 scaleX(-1) 镜像了，但 MediaPipe 坐标还是原始的(0左1右)
+                    // 所以我们看见的手指在左边（视觉上），实际 x 可能是右边（数值上）。
+                    // 原逻辑：(x - 0.5) * 2，如果 x=1(右), 结果=1(右)。
+                    // 如果用户觉得反了，说明他手往右移，图片却往左跑了。
+                    // 改为：-(x - 0.5) * 2
+                    -(landmarks[8].x - 0.5) * 2,
+                    -(landmarks[8].y - 0.5) * 2,
+                    0.5
+                );
+                vec.unproject(camera);
+                const dir = vec.sub(camera.position).normalize();
+                const distanceToPlane = -camera.position.z / dir.z;
+                const worldPos = camera.position.clone().add(dir.multiplyScalar(distanceToPlane));
+
+                if (distance < PINCH_THRESHOLD) {
+                    // --- 捏合状态 ---
+                    if (!STATE.isPinching) {
+                        STATE.isPinching = true;
+                        STATE.pinchStartDistance = distance;
+
+                        const url = IMAGE_URLS[(Math.random() * IMAGE_URLS.length) | 0];
+                        setImagePlaneTexture(url);
+
+                        imagePlane.position.copy(worldPos);
+                        imagePlane.scale.set(0, 0, 0);
+                        imagePlane.visible = true;
+                    }
+                    STATE.rotationSpeed = 0;
+                } else {
+                    // --- 张开状态 ---
+                    if (STATE.isPinching) {
+                        let openFactor = (distance - PINCH_THRESHOLD) * 5.0;
+                        openFactor = Math.min(Math.max(openFactor, 0), 1);
+                        STATE.rotationSpeed = 0;
+                        const maxScale = 5.0;
+                        const currentScale = openFactor * maxScale;
+                        const aspect = (imagePlane && imagePlane.userData && imagePlane.userData.aspect) ? imagePlane.userData.aspect : 1;
+                        imagePlane.scale.set(currentScale * aspect, currentScale, 1);
+                        imagePlane.position.lerp(worldPos, 0.1);
+                    } else {
+                        STATE.rotationSpeed = 0.5;
+                    }
+                }
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        hands.onResults(onResults);
+
+        const cameraFeed = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240,
+            facingMode: 'user'  // 默认使用前置摄像头
+        });
+        cameraFeed.start();
+
+        // ==========================================
+        // 7. 动画循环
+        // ==========================================
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 更新 Uniforms
+            if (galaxyMaterial) {
+                // 旋转逻辑分支
+                if (STATE.isManualRotating && galaxyPoints) {
+                    // 手动跟随模式：平滑旋转整个星系容器
+                    // 此时不增加内部 uTime，让星云内部冻结，只旋转整体
+                    galaxyPoints.rotation.y += (STATE.manualRotationTarget - galaxyPoints.rotation.y) * 0.1;
+                } else {
+                    // 自动模式：内部 Shader 旋转
+                    // 恢复容器旋转到0 (或者保留当前角度继续转，这里选择慢慢回正)
+                    if(galaxyPoints) {
+                         galaxyPoints.rotation.y += (0 - galaxyPoints.rotation.y) * 0.05;
+                    }
+                    time += 0.01 * STATE.rotationSpeed;
+                    galaxyMaterial.uniforms.uTime.value = time;
+                }
+
+                // 变形动画 (平滑过渡)
+                const targetFactor = STATE.morphTarget === 'TEXT' ? 1.0 : 0.0;
+                STATE.morphFactor += (targetFactor - STATE.morphFactor) * 0.05;
+                galaxyMaterial.uniforms.uMorphFactor.value = STATE.morphFactor;
+            }
+
+            // 相机缩放动画 (平滑)
+            camera.position.z += (CONFIG.camZ.target - camera.position.z) * 0.05;
+
+            // 渲染
+            renderer.render(scene, camera);
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            if(galaxyMaterial) galaxyMaterial.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio, 2);
+            updateCameraDistance();
+        }
+
+        function updateCameraDistance() {
+            const aspect = window.innerWidth / window.innerHeight;
+            // 适配手机竖屏：当宽高比小于1时，增加相机距离以完整显示内容
+            if (aspect < 1.0) {
+                // 经验公式：根据宽高比反向调整距离，确保文字能看全
+                CONFIG.camZ.default = 8 / aspect * 0.75;
+            } else {
+                CONFIG.camZ.default = 8;
+            }
+
+            // 如果当前没有在进行缩放操作（即目标值大约等于旧的默认值，或者不在极值），则更新目标
+            const isMin = Math.abs(CONFIG.camZ.target - CONFIG.camZ.min) < 0.5;
+            const isMax = Math.abs(CONFIG.camZ.target - CONFIG.camZ.max) < 0.5;
+
+            if (!isMin && !isMax) {
+                CONFIG.camZ.target = CONFIG.camZ.default;
+            }
+        }
+
+        // 启动
+        initThree();
+
+    </script>
+</body>
+</html>

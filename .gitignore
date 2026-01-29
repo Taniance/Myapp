@@ -1,1 +1,50 @@
-.claude/
+# Dependencies
+node_modules/
+backend/node_modules/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Runtime data
+pids/
+*.pid
+*.seed
+*.pid.lock
+
+# Uploads (keep structure, ignore content)
+uploads/*
+!uploads/.gitkeep
+!uploads/default/
+!uploads/temp/
+
+# Generated static pages
+static-pages/*
+!static-pages/.gitkeep
+
+# Docker volumes data (if stored locally)
+mariadb-data/
+redis-data/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Test coverage
+coverage/
+
+# Build output
+dist/
+build/
